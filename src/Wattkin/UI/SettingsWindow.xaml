@@ -116,6 +116,7 @@
                     <StackPanel>
                         <Border Style="{StaticResource Lc.Card}">
                             <StackPanel>
+                                <ui:PowerAndFans x:Name="LiveChoices" Margin="0,0,0,12" />
                                 <TextBlock Text="Automatic switching" Style="{StaticResource Lc.Section}" />
                                 <CheckBox x:Name="AutoSwitch" Content="Switch profile when the charger is plugged in or unplugged" Click="OnAutoChanged" />
                                 <TextBlock Style="{StaticResource Lc.Hint}" Margin="0,0,0,4" Text="Each rule can also leave the profile as it is." />

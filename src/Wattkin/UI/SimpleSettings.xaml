@@ -70,6 +70,8 @@
             <TextBlock Text="Performance" Style="{StaticResource Lc.GroupTitle}" />
             <Border Style="{StaticResource Lc.Group}">
                 <StackPanel>
+                    <ui:PowerAndFans x:Name="LiveChoices" Margin="18,13" />
+                    <Border Style="{StaticResource Lc.Divider}" />
                     <Grid Style="{StaticResource Lc.Row}">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                         <StackPanel VerticalAlignment="Center">

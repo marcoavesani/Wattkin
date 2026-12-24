@@ -46,7 +46,21 @@ public sealed record EcCapabilities(
     bool HasFanCurves,
     bool HasFullFanTable = false,
     bool HasSportMode = false,
-    bool HasKeyboardColor = false);
+    bool HasKeyboardColor = false,
+    FanOptions FanOptions = default);
+
+/// <summary>What the quick selector can apply now. Always allow releasing a saved manual choice.</summary>
+public readonly record struct FanOptions(bool HasMode, bool Silent, bool Curves, bool Full)
+{
+    public bool Supports(string? choice) => choice is null || (HasMode && choice switch
+    {
+        "auto" => true,
+        "silent" => Silent,
+        "full" => Full,
+        "default" => Curves,
+        _ => Curves && choice.StartsWith("fan:", StringComparison.Ordinal),
+    });
+}
 
 /// <summary>
 /// Owns the EC connection and everything that writes to hardware.
@@ -97,6 +111,9 @@ public sealed partial class HardwareService : IDisposable
     private DateTime _percentUnknownSinceUtc = DateTime.MaxValue;
     private volatile bool _simulatingSeen;
     private int? _ecLimitSeen;
+
+    // A profile spans both the EC and Windows. Keep their order even when a click races a charger change.
+    private readonly object _profileGate = new();
 
     // Profile auto-switching (monitor thread).
     private bool? _lastOnAc;
@@ -179,7 +196,7 @@ public sealed partial class HardwareService : IDisposable
             // Killed during a forced fan mode: the first profile applied puts Cooler Boost back as it was.
             if (_store.Current.CoolerBoostBeforeForce is { } boostBefore)
             {
-                _fansBeforeForce = new FansBeforeForce(null, boostBefore, null, null);
+                _fansBeforeForce = new FanSnapshot(null, boostBefore, null, null);
             }
 
             CaptureFactoryFanCurve(ec); // before any profile can write a curve of its own
@@ -327,7 +344,13 @@ public sealed partial class HardwareService : IDisposable
         // which take seconds, and the UI's own hardware calls mustn't wait for that.
         if (apply is { } a)
         {
-            ApplyProfile(a.Name, a.Scope, a.Announce);
+            lock (_profileGate)
+            {
+                // A manual selection may have won the race after the rule was calculated. Never let
+                // that stale rule switch the base profile, its keyboard, display or unpinned fans.
+                var current = PendingProfile(_store.Current, a);
+                ApplyProfileCore(current.Name, current.Scope, current.Announce);
+            }
         }
     }
 
@@ -476,10 +499,7 @@ public sealed partial class HardwareService : IDisposable
             _reconcileNow = true;
             Log.Info(onAc ? "Charger connected." : "Charger disconnected.");
             ApplyKeyboardSettings(onAc);
-            if (settings.AutoProfile(onAc, percent) is { } rule)
-            {
-                apply = (rule, ProfileScope.Full, true);
-            }
+            apply = SourceChangeProfile(settings, onAc, percent);
         }
         else
         {
@@ -510,9 +530,22 @@ public sealed partial class HardwareService : IDisposable
     public static string StartupProfile(AppSettings settings, bool onAc, double? percent = null) =>
         settings.ActiveProfileOnAc != onAc && settings.AutoProfile(onAc, percent) is { } rule ? rule : settings.ActiveProfile;
 
-    private enum ProfileScope
+    /// <summary>Windows keeps separate AC/DC modes. Even with rules paused, reapply pinned choices
+    /// on the new source, without replaying unrelated keyboard or display changes.</summary>
+    internal static (string Name, ProfileScope Scope, bool Announce)? SourceChangeProfile(AppSettings settings, bool onAc, double? percent) =>
+        settings.AutoProfile(onAc, percent) is { } rule ? (rule, ProfileScope.Full, true)
+        : settings.HasOverrides ? (settings.ActiveProfile, ProfileScope.Manual, false) : null;
+
+    internal static (string? Name, ProfileScope Scope, bool Announce) PendingProfile(AppSettings settings,
+        (string Name, ProfileScope Scope, bool Announce) pending) =>
+        settings.PowerOverride == WindowsPowerMode.Unchanged ? pending
+            : (null, pending.Announce ? ProfileScope.Manual : pending.Scope, false);
+
+    internal enum ProfileScope
     {
-        /// <summary>EC settings only (they can reset across boots and sleep).</summary>
+        /// <summary>Only the pinned choices, on a source change or when pinning power.</summary>
+        Manual,
+        /// <summary>EC settings (they can reset across boots and sleep) and any pinned Windows mode.</summary>
         Hardware,
         /// <summary>EC plus Windows power mode, CPU boost/max state, refresh rate and dGPU.</summary>
         Full,
@@ -520,12 +553,42 @@ public sealed partial class HardwareService : IDisposable
 
     public Task ApplyProfileAsync(string name) => Task.Run(() => ApplyProfile(name, ProfileScope.Full, announce: false));
 
+    public Task SetPowerOverrideAsync(WindowsPowerMode mode) => Task.Run(() =>
+    {
+        lock (_profileGate)
+        {
+            string? name;
+            lock (_gate)
+            {
+                if (Writer is not { CanWrite: true } || _disposed || _suspended || !Enum.IsDefined(mode))
+                {
+                    return;
+                }
+
+                _store.Update(s => s.PowerOverride = mode);
+                var onAc = _lastOnAc ?? _monitor.Latest?.Power.OnAc ?? true;
+                name = _store.Current.AutoProfile(onAc, _monitor.Latest?.Power.Percent);
+            }
+
+            // Returning to the rules applies today's matching profile immediately, not at the next unplug.
+            ApplyProfileCore(name, mode == WindowsPowerMode.Unchanged ? ProfileScope.Full : ProfileScope.Manual, false);
+        }
+    });
+
+    private void ApplyProfile(string? name, ProfileScope scope, bool announce)
+    {
+        lock (_profileGate)
+        {
+            ApplyProfileCore(name, scope, announce);
+        }
+    }
+
     /// <summary>
     /// EC writes happen under the hardware lock; slow Windows changes (dGPU, display) outside it.
     /// <paramref name="name"/> null: the active profile, looked up under the lock (after sleep, so a
     /// profile the rules applied meanwhile isn't overwritten by the one from before).
     /// </summary>
-    private void ApplyProfile(string? name, ProfileScope scope, bool announce)
+    private void ApplyProfileCore(string? name, ProfileScope scope, bool announce)
     {
         if (!_controls)
         {
@@ -533,26 +596,36 @@ public sealed partial class HardwareService : IDisposable
         }
 
         Profile? profile;
-        var appliedOnAc = _lastOnAc ?? _monitor.Latest?.Power.OnAc ?? true; // the charger as the rules see it (a drain counts as plugged in)
+        bool appliedOnAc, fixedPower;
         lock (_gate)
         {
-            profile = _store.Current.FindProfile(name ?? _store.Current.ActiveProfile);
+            if (_disposed || _suspended)
+            {
+                return;
+            }
+
+            appliedOnAc = _lastOnAc ?? _monitor.Latest?.Power.OnAc ?? true; // a drain counts as plugged in
+            fixedPower = _store.Current.PowerOverride != WindowsPowerMode.Unchanged;
+            profile = _store.Current.EffectiveProfile(scope == ProfileScope.Manual ? null : name);
             if (profile is null)
             {
                 return;
             }
 
-            if (_ec is { } ec && !_disposed)
+            if (_ec is { } ec)
             {
-                if (profile.Performance is { } shift)
+                if ((scope != ProfileScope.Manual || fixedPower) && profile.Performance is { } shift)
                 {
                     ec.SetShiftMode(shift);
                 }
 
-                ApplyFans(ec, profile);
+                if (scope != ProfileScope.Manual || _store.Current.FanOverride is not null)
+                {
+                    ApplyFans(ec, profile);
+                }
             }
 
-            if (!_disposed && profile.KeyboardLevel is { } level)
+            if (scope != ProfileScope.Manual && profile.KeyboardLevel is { } level)
             {
                 WriteKeyboardLevel(level); // the EC's register, or the USB light
             }
@@ -573,7 +646,7 @@ public sealed partial class HardwareService : IDisposable
             }
         }
 
-        if (scope == ProfileScope.Full)
+        if (scope == ProfileScope.Full || fixedPower)
         {
             try
             {
@@ -585,6 +658,11 @@ public sealed partial class HardwareService : IDisposable
                     if (profile.CpuBoost is { } boost)
                     {
                         WindowsPower.SetCpuBoost(boost, s);
+                    }
+
+                    if (scope != ProfileScope.Full)
+                    {
+                        return;
                     }
 
                     if (profile.MaxCpuPercent is { } max)
@@ -603,7 +681,7 @@ public sealed partial class HardwareService : IDisposable
                     }
                 });
 
-                if (profile.RefreshRate is { } hz)
+                if (scope == ProfileScope.Full && profile.RefreshRate is { } hz)
                 {
                     DisplayModes.SetRefreshRate(hz);
                 }
@@ -617,7 +695,7 @@ public sealed partial class HardwareService : IDisposable
         Log.Info($"Profile applied ({scope}): {profile.Name}");
         if (announce)
         {
-            Osd?.Invoke($"Profile: {profile.Name}");
+            Osd?.Invoke(_store.Current.HasOverrides ? $"Base profile: {profile.Name}" : $"Profile: {profile.Name}");
         }
 
         SafeRefreshState();
@@ -1118,7 +1196,8 @@ public sealed partial class HardwareService : IDisposable
             settings.ActiveProfile,
             _msiRunning,
             new EcCapabilities(ec.Support, ec.MapSource, ec.CanSimulateUnplug, ec.CanSwitchGpuMode, ec.HasCoolerBoost, ec.HasKeyboardLight || HasUsbKeyboardLight, ec.HasKeyboardTimeout || HasUsbKeyboardLight,
-                HasUsbKeyboardLight ? MysticLight.MaxLevel : ec.KeyboardMaxLevel, ec.HasFanCurves, ec.HasFullFanTable, ec.HasSportMode, HasKeyboardColor: HasUsbKeyboardLight));
+                HasUsbKeyboardLight ? MysticLight.MaxLevel : ec.KeyboardMaxLevel, ec.HasFanCurves, ec.HasFullFanTable, ec.HasSportMode, HasKeyboardColor: HasUsbKeyboardLight,
+                FanOptions: AvailableFans(ec)));
         StateChanged?.Invoke();
     }
 

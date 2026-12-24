@@ -59,6 +59,21 @@ public sealed class Profile
 
     public Profile Clone() => (Profile)MemberwiseClone();
 
+    internal void ApplyFanChoice(string? choice)
+    {
+        CoolerBoost = choice == "full";
+        (Fan, FanProfileName) = choice switch
+        {
+            "unchanged" => ((FanMode?)null, (string?)null),
+            "auto" or "full" => (FanMode.Auto, null), // full speed is Cooler Boost on top of Auto
+            "silent" => (FanMode.Silent, null),
+            "default" => (FanMode.Custom, null),
+            "off" => (FanMode.Custom, FanProfile.Off),
+            { } c when c.StartsWith("fan:", StringComparison.Ordinal) => (FanMode.Custom, c[4..]),
+            _ => (Fan, FanProfileName),
+        };
+    }
+
     public static List<Profile> Defaults() =>
     [
         new()
@@ -172,6 +187,13 @@ public sealed class AppSettings
     /// says whether the low-battery rule was already dealt with (picked by the rule, or by hand while low).
     /// </summary>
     public double? ActiveProfilePercent { get; set; }
+
+    // A fixed mode pauses the rules without overwriting them. Unchanged follows the profile.
+    public WindowsPowerMode PowerOverride { get; set; }
+    // Same identifiers as the profile editor; null follows the profile. No experimental Off shortcut.
+    public string? FanOverride { get; set; }
+    [JsonIgnore]
+    public bool HasOverrides => PowerOverride != WindowsPowerMode.Unchanged || FanOverride is not null;
 
     // Automatic switching: each rule names a profile, or null to leave the profile alone. Nulls are
     // written to the file, so "leave alone" survives a restart instead of coming back as the default.
@@ -300,6 +322,43 @@ public sealed class AppSettings
     public Profile? FindProfile(string? name) =>
         Profiles.FirstOrDefault(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
 
+    /// <summary>Resolve the live settings without modifying a saved profile, even a renamed or custom one.</summary>
+    public Profile? EffectiveProfile(string? name = null)
+    {
+        var profile = FindProfile(name ?? ActiveProfile)?.Clone();
+        if (profile is null)
+        {
+            return null;
+        }
+
+        if (PowerOverride != WindowsPowerMode.Unchanged)
+        {
+            profile.WindowsMode = PowerOverride;
+            profile.Performance = PowerOverride switch
+            {
+                WindowsPowerMode.BestPerformance => ShiftMode.Turbo,
+                WindowsPowerMode.BestEfficiency => ShiftMode.Eco,
+                _ => ShiftMode.Balanced,
+            };
+            profile.CpuBoost = PowerOverride != WindowsPowerMode.BestEfficiency;
+        }
+
+        if (FanOverride is { } choice)
+        {
+            profile.ApplyFanChoice(choice);
+        }
+
+        return profile;
+    }
+
+    /// <summary>Only the quick selector's options, never an arbitrary editor tag from settings.json.</summary>
+    public string? ValidFanOverride(string? choice) => choice switch
+    {
+        "auto" or "silent" or "default" or "full" => choice,
+        { } c when c.StartsWith("fan:", StringComparison.Ordinal) && FindFanProfile(c[4..]) is { } fan => "fan:" + fan.Name,
+        _ => null,
+    };
+
     /// <summary>FanProfiles, like Profiles, is only ever replaced, never mutated in place.</summary>
     public FanProfile? FindFanProfile(string? name) =>
         FanProfiles.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase));
@@ -316,6 +375,12 @@ public sealed class AppSettings
         var name when string.Equals(name, FanProfile.Off, StringComparison.OrdinalIgnoreCase) => (FanProfile.OffSpeeds(), UnrestrictedFanCurves),
         var name => FindFanProfile(name) is { } fan ? (fan.Speeds, UnrestrictedFanCurves) : (FactoryFanCurve, false),
     };
+
+    /// <summary>Only a validated copy of the laptop's own whole table may bypass normal safety rules.</summary>
+    internal bool IsFactoryTable(FanTable? table) => table is not null && FactoryFanTable is { } factory
+        && factory.LooksLikeFactory() && table.SameAs(factory);
+
+    internal bool AllowUnrestrictedRestore(FanTable? table) => UnrestrictedFanCurves || IsFactoryTable(table);
 
     /// <summary>
     /// Where the laptop takes whole fan tables: the table a profile's fan choice stands for (the same
@@ -335,7 +400,7 @@ public sealed class AppSettings
     /// threshold; at or below it), or null when the matching rule leaves the profile alone.
     /// </summary>
     public string? AutoProfile(bool onAc, double? percent) =>
-        !AutoSwitchProfiles ? null
+        PowerOverride != WindowsPowerMode.Unchanged || !AutoSwitchProfiles ? null
         : onAc ? AcProfile
         : IsLow(percent) && LowBatteryProfile is { } low ? low // "Leave as is" here: no low-battery rule, the battery one applies
         : BatteryProfile;
@@ -370,7 +435,6 @@ public sealed class AppSettings
         return rebuilt;
     }
 
-    /// <summary>A fan profile was renamed (or deleted, <paramref name="newName"/> null): profiles that used it follow.</summary>
     /// <summary>
     /// Quiet and Cool as Wattkin ships them (fitted to the laptop's own curve where its table can't take
     /// the shipped ones): an edited one is replaced, a deleted one comes back. Other fan profiles stay.
@@ -391,8 +455,14 @@ public sealed class AppSettings
         restored.ForEach(d => RenameFanProfile(d.Name, d.Name)); // a profile that named it "quiet" follows the spelling
     }
 
+    /// <summary>Named curves follow a rename; deleting one returns its users to the laptop's own curve.</summary>
     public void RenameFanProfile(string oldName, string? newName)
     {
+        if (string.Equals(FanOverride, "fan:" + oldName, StringComparison.OrdinalIgnoreCase))
+        {
+            FanOverride = newName is null ? "default" : "fan:" + newName;
+        }
+
         foreach (var p in Profiles.Where(p => string.Equals(p.FanProfileName, oldName, StringComparison.OrdinalIgnoreCase)))
         {
             p.FanProfileName = newName;
@@ -465,6 +535,12 @@ public sealed class AppSettings
             {
                 p.FanProfileName = null;
             }
+        }
+
+        FanOverride = ValidFanOverride(FanOverride);
+        if (!Enum.IsDefined(PowerOverride))
+        {
+            PowerOverride = WindowsPowerMode.Unchanged;
         }
 
         if (FactoryFanCurve?.Problem(unrestricted: true) is not null)

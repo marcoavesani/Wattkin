@@ -419,6 +419,9 @@ public sealed class EmbeddedController : IEcSensorSource
         return true;
     }
 
+    public bool HasFanMode => CanWrite && _fanOk && (UsesMsiLayout(_model) || _model?.FanAuto is not null);
+    public bool HasSilentMode => HasFanMode && (UsesMsiLayout(_model) || _model?.FanSilent is not null);
+
     /// <summary>The fan-curve mode, on MSI's standard layout (where the table's format is known).</summary>
     public bool HasFanCurves => CanWrite && _fanOk && UsesMsiLayout(_model);
 

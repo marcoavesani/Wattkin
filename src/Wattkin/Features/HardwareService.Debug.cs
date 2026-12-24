@@ -30,13 +30,14 @@ public sealed partial class HardwareService
     private static readonly TimeSpan CompareStep = TimeSpan.FromSeconds(45);
 
     private volatile FanForce _fanForce;
-    private FansBeforeForce? _fansBeforeForce;
+    private FanSnapshot? _fansBeforeForce;
+    private FanSnapshot? _fansBeforeOverride;
     private long _fanForceUntilTicks;
     private int _fanTestBusy;
     private long _runFromBatteryUntilTicks;
 
     /// <summary>How the fans were when a force began; a custom curve's speeds and table where readable.</summary>
-    private sealed record FansBeforeForce(FanMode? Mode, bool? CoolerBoost, FanSpeeds? Speeds, FanTable? Table);
+    private sealed record FanSnapshot(FanMode? Mode, bool? CoolerBoost, FanSpeeds? Speeds, FanTable? Table);
 
     public FanForce ForcedFans => _fanForce;
     public bool FanTestRunning => Volatile.Read(ref _fanTestBusy) == 1;
@@ -52,6 +53,62 @@ public sealed partial class HardwareService
     private bool RunningFromBattery => DateTime.UtcNow.Ticks < Volatile.Read(ref _runFromBatteryUntilTicks);
 
     // ---- Fans ---------------------------------------------------------------------------------
+
+    private FanOptions AvailableFans(EmbeddedController ec) => new(ec.HasFanMode, ec.HasSilentMode,
+        ec.HasFanCurves && _store.Current.FactoryFanCurve is not null, ec.HasCoolerBoost);
+
+    private static FanSnapshot CaptureFans(EmbeddedController ec)
+    {
+        var mode = ec.GetFanMode();
+        var custom = mode == FanMode.Custom;
+        return new FanSnapshot(mode, ec.GetCoolerBoost(),
+            custom && ec.HasFanCurves && ec.ReadFanCurves() is { } curves ? FanSpeeds.From(curves) : null,
+            custom && ec.HasFullFanTable ? ec.ReadFullFanTable() : null);
+    }
+
+    /// <summary>Change only the fans. A profile edit also uses this path, without changing the selection.</summary>
+    public Task SetFanOverrideAsync(string? choice) => UpdateFansAsync(true, choice);
+    public Task RefreshFansAsync() => UpdateFansAsync(false, null);
+
+    private Task UpdateFansAsync(bool select, string? choice) => Task.Run(() =>
+    {
+        lock (_gate)
+        {
+            if (_disposed || _suspended || Writer is not { CanWrite: true } ec)
+            {
+                return;
+            }
+
+            var settings = _store.Current;
+            FanSnapshot? restore = null;
+            if (select)
+            {
+                if (_fanForce != FanForce.None || FanTestRunning || choice != settings.ValidFanOverride(choice)
+                    || !AvailableFans(ec).Supports(choice))
+                {
+                    return;
+                }
+
+                if (choice is not null && settings.FanOverride is null)
+                {
+                    _fansBeforeOverride = CaptureFans(ec);
+                }
+                else if (choice is null && settings.FanOverride is not null)
+                {
+                    // An Unchanged base profile must not strand Full speed or a manual curve. Across
+                    // restarts there's no trustworthy snapshot, so return control to the firmware.
+                    restore = _fansBeforeOverride is { Mode: not null } before ? before : new FanSnapshot(FanMode.Auto, false, null, null);
+                    _fansBeforeOverride = null;
+                }
+
+                _store.Update(s => s.FanOverride = choice);
+            }
+
+            ApplyFans(ec, settings.EffectiveProfile(), restore);
+        }
+
+        SafeRefreshState();
+    });
 
     /// <summary>
     /// Debug: one fan mode for a few minutes. <see cref="FanForce.None"/> goes back to the profile, and
@@ -74,13 +131,7 @@ public sealed partial class HardwareService
             // rather than leaving the forced setting.
             if (_fanForce == FanForce.None && force != FanForce.None && Writer is { } before)
             {
-                var mode = before.GetFanMode();
-                var custom = mode == FanMode.Custom;
-                _fansBeforeForce = new FansBeforeForce(
-                    mode,
-                    before.GetCoolerBoost(),
-                    custom && before.HasFanCurves && before.ReadFanCurves() is { } curves ? FanSpeeds.From(curves) : null,
-                    custom && before.HasFullFanTable ? before.ReadFullFanTable() : null);
+                _fansBeforeForce = CaptureFans(before);
                 var boost = _fansBeforeForce.CoolerBoost ?? false;
                 _store.Update(s => s.CoolerBoostBeforeForce = boost); // in case Wattkin is killed before the force ends
             }
@@ -89,7 +140,7 @@ public sealed partial class HardwareService
             Volatile.Write(ref _fanForceUntilTicks, (DateTime.UtcNow + duration).Ticks);
             if (Writer is { } ec && !_disposed)
             {
-                ApplyFans(ec, _store.Current.FindProfile(_store.Current.ActiveProfile));
+                ApplyFans(ec, _store.Current.EffectiveProfile());
             }
         }
 
@@ -98,7 +149,7 @@ public sealed partial class HardwareService
     }
 
     /// <summary>The fan part of a profile, or the forced mode while one is on. Called under the lock.</summary>
-    private void ApplyFans(EmbeddedController ec, Profile? profile)
+    private void ApplyFans(EmbeddedController ec, Profile? profile, FanSnapshot? restore = null)
     {
         switch (_fanForce)
         {
@@ -116,6 +167,12 @@ public sealed partial class HardwareService
                     table: ec.HasFullFanTable ? _store.Current.FactoryFanTable : null);
                 break;
             default:
+                // A portable copy can move to another laptop, or the fan register can fail its check
+                // at the next boot. Never replay a manual choice this machine cannot safely apply.
+                if (profile is not null && !AvailableFans(ec).Supports(_store.Current.FanOverride))
+                {
+                    profile = _store.Current.FindProfile(profile.Name);
+                }
                 if (profile is null)
                 {
                     return;
@@ -129,13 +186,13 @@ public sealed partial class HardwareService
 
                 // The laptop's own whole table (as it came) is always allowed: the safety rules for
                 // edited tables are stricter than some factory tables.
-                if (table is not null && _store.Current.FactoryFanTable is { } factory && factory.LooksLikeFactory() && table.SameAs(factory))
+                if (_store.Current.IsFactoryTable(table))
                 {
                     unrestricted = true;
                 }
 
                 var leftAlone = profile.Fan is null && !profile.CoolerBoost;
-                var afterForce = _fansBeforeForce;
+                var afterForce = _fansBeforeForce ?? restore;
                 _fansBeforeForce = null;
                 if (_store.Current.CoolerBoostBeforeForce is not null)
                 {
@@ -143,14 +200,23 @@ public sealed partial class HardwareService
                 }
                 if (profile.Fan is { } fan && !ec.SetFanMode(fan, curve, unrestricted, table) && fan == FanMode.Custom)
                 {
-                    ec.SetFanMode(FanMode.Silent);
+                    Log.Warn("Fan curve refused; switching to a built-in fan mode.");
+                    if (!ec.SetFanMode(FanMode.Silent))
+                    {
+                        ec.SetFanMode(FanMode.Auto);
+                    }
                 }
                 else if (profile.Fan is null && afterForce is { Mode: { } before })
                 {
-                    // Leaving the fans alone after a force: back as they were. A custom table is written
-                    // back as it was read (it was in the controller already, so any rules it broke are
-                    // the laptop's or the user's own).
-                    ec.SetFanMode(before, afterForce.Speeds, unrestricted: true, afterForce.Table);
+                    // Consent may have been withdrawn since capture. The normal writer revalidates the
+                    // saved curve against the current safety rules; never replay an unreadable curve.
+                    var savedTable = afterForce.Table;
+                    var allow = _store.Current.AllowUnrestrictedRestore(savedTable);
+                    if ((before == FanMode.Custom && afterForce.Speeds is null && savedTable is null)
+                        || !ec.SetFanMode(before, afterForce.Speeds, allow, savedTable))
+                    {
+                        ec.SetFanMode(FanMode.Auto);
+                    }
                 }
 
                 // Fans left alone: Cooler Boost too (the Fn key may have turned it on), except that a force
@@ -241,7 +307,7 @@ public sealed partial class HardwareService
         }
 
         _fanForce = FanForce.None;
-        ApplyFans(ec, _store.Current.FindProfile(_store.Current.ActiveProfile));
+        ApplyFans(ec, _store.Current.EffectiveProfile());
     }
 
     /// <summary>

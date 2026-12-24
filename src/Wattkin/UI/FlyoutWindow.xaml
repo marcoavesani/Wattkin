@@ -98,7 +98,8 @@
         <!-- Controls: every choice fills the card's width -->
         <Border x:Name="ControlsCard" Style="{StaticResource Lc.Card}">
             <StackPanel>
-                <TextBlock Text="Profile" Style="{StaticResource Lc.Label}" Margin="0,0,0,6" />
+                <ui:PowerAndFans x:Name="LiveChoices" Margin="0,0,0,10" />
+                <TextBlock x:Name="ProfileLabel" Text="Profile" Style="{StaticResource Lc.Label}" Margin="0,0,0,6" />
                 <UniformGrid x:Name="ProfilePanel" Rows="1" Margin="-2,0,-2,6" />
                 <TextBlock x:Name="ProfileDetails" Style="{StaticResource Lc.Hint}" Margin="0,0,0,12" />
 

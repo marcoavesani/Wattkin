@@ -55,7 +55,7 @@ internal sealed class TrayIcon : IDisposable
             tooltip += $" · {percent:0}%";
         }
 
-        tooltip += $"\n{Fmt.BatteryLine(snapshot.Power, hardware.ChargeStatus, coarse: true)}\nProfile: {settings.ActiveProfile}";
+        tooltip += $"\n{Fmt.BatteryLine(snapshot.Power, hardware.ChargeStatus, coarse: true)}\n{(settings.HasOverrides ? "Base profile" : "Profile")}: {settings.ActiveProfile}";
         tooltip = tooltip.Length > 127 ? tooltip[..127] : tooltip;
         if (tooltip != _currentTooltip)
         {
@@ -189,7 +189,7 @@ internal sealed class TrayIcon : IDisposable
         var app = App.Current;
         _menu = new ContextMenu();
 
-        var profiles = new MenuItem { Header = "Profile" };
+        var profiles = new MenuItem { Header = app.Store.Current.HasOverrides ? "Base profile" : "Profile" };
         foreach (var profile in app.Store.Current.Profiles)
         {
             var item = new MenuItem { Header = profile.Name, IsCheckable = true, IsChecked = profile.Name == app.Store.Current.ActiveProfile };
