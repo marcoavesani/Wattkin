@@ -29,16 +29,18 @@ The tray icon *is* the reading:
 
 ## Install
 
-1. Download **Wattkin.exe** from the [latest release](https://github.com/CoppingEthan/Wattkin/releases/latest).
+For the independent **Power mode** and **Fan profile** selectors, use this fork's [releases](https://github.com/marcoavesani/Wattkin/releases), the artifacts in [Actions](https://github.com/marcoavesani/Wattkin/actions), or [build from source](#building-from-source). Upstream releases do not include these controls.
+
+1. Download **Wattkin.exe** from this fork's [latest release](https://github.com/marcoavesani/Wattkin/releases/latest).
 2. Run it and click **Install**.
 
-Wattkin installs itself, starts with Windows and keeps itself up to date. It needs the [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0), which Windows offers to download if it's missing.
+Wattkin installs itself and starts with Windows. It needs the [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0), which Windows offers to download if it's missing. Builds from this fork's workflow have upstream updates disabled: download future versions from this fork.
 
 To uninstall, go to **Settings › Apps › Installed apps › Wattkin**. Your Windows power settings are put back and the battery charges to 100% again.
 
 ### Portable version
 
-**Wattkin-portable.zip**, on the same release page, runs from whatever folder you unzip it to and needs nothing else installed. It brings its own .NET, which makes it about 150 MB unzipped. Its settings, logs and battery history stay in a `data` folder next to it. It asks for administrator rights each time it starts, because it can't start with Windows, and it doesn't update itself. Settings tells you when there's a new version.
+**Wattkin-portable.zip**, on the same release page, runs from whatever folder you unzip it to and needs nothing else installed. It brings its own .NET, which makes it about 150 MB unzipped. Its settings, logs and battery history stay in a `data` folder next to it. It asks for administrator rights each time it starts, because it can't start with Windows, and it doesn't update itself.
 
 A few things can't live in a folder: the laptop keeps the charge limit itself, profiles change Windows' power settings, and Windows needs Wattkin's description of MSI's firmware interface. Before deleting the folder, use **Remove from this PC** (Expert settings › General) to put them back.
 
@@ -77,6 +79,20 @@ You don't need MSI Center, and you never need to install it. If it's already on 
 | ![Fan profiles](docs/images/settings-expert-fans-dark.png) | ![Debug tab](docs/images/settings-expert-debug-dark.png) |
 </details>
 
+## Power mode and fan profile
+
+Pick **Power mode** and **Fan profile** separately in the tray flyout, in **Simple** settings or under **Expert › Profiles**.
+
+| Power mode | MSI mode | Windows power mode | Turbo boost |
+| --- | --- | --- | --- |
+| Performance | Turbo | Best performance | On |
+| Balanced | Balanced | Balanced | On |
+| Energy efficient | Eco | Best power efficiency | Off |
+
+A fixed **Power mode** pauses automatic profile switching when you plug in, unplug or run low on battery. Choose **Follow profile** to resume your saved rules. Wattkin doesn't change those rules or turn off Windows' battery protections. The active profile's CPU limits still apply, even with turbo boost on.
+
+Under **Fan profile**, **Follow profile** uses the active profile's fan setting. Any other choice stays in place when profiles change. **Auto** and **Silent** are the laptop's firmware modes. **Laptop default** uses the fan curve Wattkin first read from the laptop. You can also pick a named curve like **Quiet** or **Cool**, or **Full speed** where available. Forcing a fan mode or running a fan test in **Debug** takes priority.
+
 ## Supported laptops
 
 | Laptops | What works |
@@ -102,15 +118,28 @@ Nothing leaves your laptop apart from the daily update check. Settings are kept 
 You need the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0). In PowerShell:
 
 ```powershell
-git clone https://github.com/CoppingEthan/Wattkin.git
+git clone https://github.com/marcoavesani/Wattkin.git
 cd Wattkin
 powershell -ExecutionPolicy Bypass -File .\build.ps1     # runs the tests, then builds .\dist\Wattkin.exe and Wattkin-portable.zip
 powershell -ExecutionPolicy Bypass -File .\install.ps1   # installs your build
 ```
 
-`-ExecutionPolicy Bypass` is only needed where Windows blocks scripts, and applies to that run only. If you publish a fork, set `WattkinUpdates` to `false` in `src\Wattkin\Wattkin.csproj`, so this repository's releases don't replace your builds.
+`-ExecutionPolicy Bypass` is only needed where Windows blocks scripts, and applies to that run only. If you publish a fork, set `WattkinUpdates` to `false` in `src\Wattkin\Wattkin.csproj`, so upstream releases don't replace your builds.
 
 `powershell -ExecutionPolicy Bypass -File .\tools\selftest.ps1` checks a build against the laptop: read-only checks first, then (after a prompt) tests that change each setting and put it back, then the power each performance mode allows under load. Close Wattkin first. Reports are saved in `%LOCALAPPDATA%\Wattkin\selftest`.
+
+### GitHub Actions and releases
+
+[Windows build and release](.github/workflows/build-release.yml) runs `build.ps1` on Windows for branch pushes, pull requests and manual runs. The **Wattkin-win-x64** artifact contains `Wattkin.exe`, `Wattkin-portable.zip` and `SHA256SUMS.txt` for 14 days. The job runs the test suite before packaging.
+
+To publish, tag the exact commit you want to release and push that tag. Use a new `vMAJOR.MINOR.PATCH` each time, for example:
+
+```sh
+git tag -a v1.3.3 -m "Wattkin 1.3.3"
+git push origin v1.3.3
+```
+
+Only a version tag push publishes a release. The tag supplies the binary version; no project edit is needed. The release job verifies the checksums and uses GitHub's built-in token to publish the tested files to this repository. No personal token or upstream signing key is needed. Do not use `tools/release.ps1` for this fork: that tool targets the original author's signed releases.
 
 ## Tech Stack
 

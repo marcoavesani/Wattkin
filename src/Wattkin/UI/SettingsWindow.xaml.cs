@@ -472,6 +472,7 @@ public partial class SettingsWindow : Window
                 CalibrationFast.IsChecked = running.FastDischarge; // before a start, it's the user's choice for it
             }
 
+            LiveChoices.Refresh();
             Simple.Load();
             CalibrationHistory.Text = s.CalibrationHistory.Count == 0
                 ? "No calibrations yet."
@@ -783,6 +784,7 @@ public partial class SettingsWindow : Window
         RefreshCalibration();
         UpdateCalibrationSuggestion();
         RefreshDebugControls(state);
+        LiveChoices.Refresh();
         Simple.RefreshState();
     }
 
@@ -1006,21 +1008,6 @@ public partial class SettingsWindow : Window
         { FanProfileName: var n } when string.Equals(n, FanProfile.Off, StringComparison.OrdinalIgnoreCase) => "off",
         { FanProfileName: var n } => "fan:" + n,
     };
-
-    private static void ApplyFanChoice(Profile p, string? choice)
-    {
-        p.CoolerBoost = choice == "full";
-        (p.Fan, p.FanProfileName) = choice switch
-        {
-            "unchanged" => ((FanMode?)null, (string?)null),
-            "auto" or "full" => (FanMode.Auto, null), // full speed is Cooler Boost on top of Auto
-            "silent" => (FanMode.Silent, null),
-            "default" => (FanMode.Custom, null),
-            "off" => (FanMode.Custom, FanProfile.Off),
-            { } c when c.StartsWith("fan:", StringComparison.Ordinal) => (FanMode.Custom, c[4..]),
-            _ => (p.Fan, p.FanProfileName),
-        };
-    }
 
     /// <summary>The Fans dropdown: the firmware's modes, the laptop's own curve, every fan profile, full speed and off.</summary>
     private void RebuildFanChoices(AppSettings s)
@@ -1277,7 +1264,7 @@ public partial class SettingsWindow : Window
         RefreshFanProfileList(select: FanProfile.LaptopDefault);
         if (inUse)
         {
-            await App.Current.Hardware.ApplyProfileAsync(App.Current.Store.Current.ActiveProfile);
+            await App.Current.Hardware.RefreshFansAsync();
         }
     }
 
@@ -1296,7 +1283,7 @@ public partial class SettingsWindow : Window
         OnFanProfileSelected(null, null); // the editor may be showing one of the two
         if (inUse)
         {
-            await App.Current.Hardware.ApplyProfileAsync(App.Current.Store.Current.ActiveProfile);
+            await App.Current.Hardware.RefreshFansAsync();
         }
     }
 
@@ -1342,13 +1329,13 @@ public partial class SettingsWindow : Window
         // In use right now: the laptop gets the new curve straight away.
         if (inUse)
         {
-            await App.Current.Hardware.ApplyProfileAsync(App.Current.Store.Current.ActiveProfile);
+            await App.Current.Hardware.RefreshFansAsync();
         }
     }
 
     private void OnFanProfileRevert(object sender, RoutedEventArgs e) => OnFanProfileSelected(null, null);
 
-    private void OnFanUnrestricted(object sender, RoutedEventArgs e)
+    private async void OnFanUnrestricted(object sender, RoutedEventArgs e)
     {
         if (FanUnrestricted.IsChecked == true)
         {
@@ -1357,6 +1344,10 @@ public partial class SettingsWindow : Window
         else
         {
             App.Current.Store.Update(s => s.UnrestrictedFanCurves = false);
+            if (App.Current.Store.Current.EffectiveProfile() is { Fan: FanMode.Custom })
+            {
+                await App.Current.Hardware.RefreshFansAsync();
+            }
             Log.Info("Fans: back to the safety rules (profiles set to Off use Silent instead).");
         }
 
@@ -1364,7 +1355,7 @@ public partial class SettingsWindow : Window
     }
 
     private static bool UsedByActiveProfile(string fanProfile) =>
-        App.Current.Store.Current is var s && s.FindProfile(s.ActiveProfile) is { Fan: FanMode.Custom, CoolerBoost: false } active
+        App.Current.Store.Current.EffectiveProfile() is { Fan: FanMode.Custom, CoolerBoost: false } active
         && string.Equals(active.FanProfileName, fanProfile, StringComparison.OrdinalIgnoreCase);
 
     private static string UniqueFanName(string baseName)
@@ -1401,7 +1392,7 @@ public partial class SettingsWindow : Window
         {
             editing.Name = newName;
             editing.Performance = (PShift.SelectedItem as ComboBoxItem)?.Tag as ShiftMode?; // null: leave the firmware's mode alone
-            ApplyFanChoice(editing, fanChoice);
+            editing.ApplyFanChoice(fanChoice);
             editing.WindowsMode = TagOf<WindowsPowerMode>(PWindows);
             editing.CpuBoost = (PCpuBoost.SelectedItem as ComboBoxItem)?.Tag as bool?;
             editing.MaxCpuPercent = (PMaxCpu.SelectedItem as ComboBoxItem)?.Tag as int?;

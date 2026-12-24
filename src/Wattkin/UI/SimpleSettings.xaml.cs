@@ -126,6 +126,7 @@ public partial class SimpleSettings : UserControl
             LimitText.Text = LimitDescription(s);
             FullOnceToggle.IsChecked = s.FullChargeOnce;
 
+            LiveChoices.Refresh();
             var names = string.Join("|", s.Profiles.Select(p => p.Name));
             if (names != _profileNames)
             {
@@ -141,6 +142,11 @@ public partial class SimpleSettings : UserControl
             AcText.Text = Describe(s.FindProfile(s.AcProfile));
             DcText.Text = Describe(s.FindProfile(s.BatteryProfile))
                 + (s.AutoSwitchProfiles && s.LowBatteryThreshold > 0 && s.LowBatteryProfile is { } low ? $" At {s.LowBatteryThreshold}% or less it switches to {low} by itself." : "");
+
+            if (s.PowerOverride != WindowsPowerMode.Unchanged)
+            {
+                AcText.Text = DcText.Text = "Paused. Select Follow profile under Power mode to resume.";
+            }
 
             AutoOffToggle.IsChecked = s.KeyboardTimeout != KeyboardTimeout.AlwaysOn;
             _keyboardColors.Show(s.KeyboardColor);
@@ -216,7 +222,8 @@ public partial class SimpleSettings : UserControl
                 ? "When the laptop's keyboard isn't used for that long; its next key press brings the light back."
                 : "After about 10 seconds; any key brings it back.";
             AutoOffToggle.IsEnabled = state.CanWrite && state.Caps?.HasKeyboardTimeout != false;
-            AcProfile.IsEnabled = DcProfile.IsEnabled = state.CanWrite;
+            LiveChoices.Refresh();
+            AcProfile.IsEnabled = DcProfile.IsEnabled = state.CanWrite && app.Store.Current.PowerOverride == WindowsPowerMode.Unchanged;
             ScreenKeysToggle.IsEnabled = app.Hardware.ControlsHardware;
             ScreenKeysText.Text = app.Screen.Problem is { } screenProblem && app.Store.Current.ScreenHotkeys
                 ? screenProblem

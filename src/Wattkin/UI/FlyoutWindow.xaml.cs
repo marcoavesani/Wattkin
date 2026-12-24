@@ -413,6 +413,8 @@ public partial class FlyoutWindow : Window
         _updating = true;
         try
         {
+            LiveChoices.Refresh();
+            ProfileLabel.Text = settings.HasOverrides ? "Base profile" : "Profile";
             var key = string.Join("|", settings.Profiles.Select(p => p.Name));
             if (key != _profilesKey)
             {
@@ -428,7 +430,7 @@ public partial class FlyoutWindow : Window
                     var name = profile.Name;
                     var button = Segment(name, "profile", name);
                     button.Margin = new Thickness(2, 0, 2, ProfilePanel.Rows > 1 ? 4 : 0);
-                    button.Checked += (_, _) => ProfileDetails.Text = Fmt.ProfileDetails(profile);
+                    button.Checked += (_, _) => ProfileDetails.Text = Fmt.ProfileDetails(app.Store.Current.EffectiveProfile(name) ?? profile);
                     button.Checked += async (_, _) =>
                     {
                         if (!_updating)
@@ -447,7 +449,7 @@ public partial class FlyoutWindow : Window
                 button.IsChecked = known && (string)button.Tag == settings.ActiveProfile;
             }
 
-            ProfileDetails.Text = known && settings.FindProfile(settings.ActiveProfile) is { } active ? Fmt.ProfileDetails(active) : "";
+            ProfileDetails.Text = known && settings.EffectiveProfile() is { } active ? Fmt.ProfileDetails(active) : "";
             ProfileDetails.Visibility = ProfileDetails.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
 
             var isPreset = settings.ChargeResumeBelow is null && LimitChoices.Contains(settings.ChargeLimit) && !settings.FullChargeOnce;
